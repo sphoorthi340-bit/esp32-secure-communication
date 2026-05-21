@@ -1,0 +1,27 @@
+# Arduino IDE
+build/
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+*.d
+*.eep
+*.lss
+*.sym
+
+# PlatformIO (if you switch to it later)
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini

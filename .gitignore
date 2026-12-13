@@ -25,3 +25,6 @@ build/
 ehthumbs.db
 Thumbs.db
 desktop.ini
+
+# Per-node configuration and shared secrets
+link_config.h

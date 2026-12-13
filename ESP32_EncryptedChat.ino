@@ -1,41 +1,5 @@
-/*
- * ╔══════════════════════════════════════════════════════╗
- * ║   ESP32 ENCRYPTED CHAT TERMINAL — MASTER SKETCH v2  ║
- * ║   AES-128-ECB (Hardware) + ChaCha20 (Software)      ║
- * ║   ESP-NOW Bidirectional | T9 Keypad | OLED UI        ║
- * ╚══════════════════════════════════════════════════════╝
- *
- * ── FLASH INSTRUCTIONS ──────────────────────────────────
- *   Node A:  set THIS_NODE = 0  →  compile & flash
- *   Node B:  set THIS_NODE = 1  →  compile & flash
- *   Same code, same binary — only THIS_NODE changes.
- *
- * ── KEYPAD CONTROLS ─────────────────────────────────────
- *   2–9   T9 multi-tap  (2=ABC  3=DEF  4=GHI  5=JKL
- *                        6=MNO  7=PQRS 8=TUV  9=WXYZ)
- *   1     punctuation cycle  . , ! ?
- *   0     SPACE
- *   *     backspace / cancel T9 cycle
- *   #     ENCRYPT + SEND message
- *   D     TAMPER DEMO — wrong-key decrypt of last packet
- *   A/B/C reserved
- *
- * ── GPIO MAP (same on both nodes) ───────────────────────
- *   OLED  SDA=21  SCL=22
- *   KP    R1=13 R2=12 R3=14 R4=27 | C1=26 C2=25 C3=33 C4=32
- *   SWITCH GPIO 4  (INPUT_PULLUP  HIGH=AES  LOW=ChaCha20)
- *   BUZZER GPIO 15
- *   POWER  18650 Battery Shield V3 → VIN + GND
- */
-
-// ═══════════════════════════════════════════════════════
-//  ① NODE SELECTION  ← change this before each flash
-// ═══════════════════════════════════════════════════════
-#define THIS_NODE  0      // 0 = Node A | 1 = Node B
-
-// ═══════════════════════════════════════════════════════
-//  ② LIBRARIES
-// ═══════════════════════════════════════════════════════
+// Two-node ESP-NOW chat with selectable authenticated encryption.
+#include <algorithm>
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -43,60 +7,14 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Keypad.h>
-#include "mbedtls/aes.h"
+#include <esp_random.h>
+#include <freertos/queue.h>
+#include "link_config.h"
+#include "packet_crypto.h"
 
-// ═══════════════════════════════════════════════════════
-//  ③ MAC ADDRESSES  (from your earlier scan)
-// ═══════════════════════════════════════════════════════
-// Node A: 28:05:A5:35:2E:D4
-// Node B: 1C:C3:AB:B4:45:A8
+static_assert(THIS_NODE == 0 || THIS_NODE == 1, "Set THIS_NODE to 0 or 1");
+constexpr const char* MY_NAME = THIS_NODE == 0 ? "NODE-A" : "NODE-B";
 
-#if THIS_NODE == 0
-  #define MY_NAME "NODE-A"
-  uint8_t PEER_MAC[6] = {0x1C,0xC3,0xAB,0xB4,0x45,0xA8};
-#else
-  #define MY_NAME "NODE-B"
-  uint8_t PEER_MAC[6] = {0x28,0x05,0xA5,0x35,0x2E,0xD4};
-#endif
-
-// ═══════════════════════════════════════════════════════
-//  ④ CRYPTO KEYS
-// ═══════════════════════════════════════════════════════
-
-// ── AES-128 correct key (16 bytes) ──────────────────────
-const uint8_t AES_KEY[16] = {
-  0x2B,0x7E,0x15,0x16, 0x28,0xAE,0xD2,0xA6,
-  0xAB,0xF7,0x15,0x88, 0x09,0xCF,0x4F,0x3C
-};
-// ── AES-128 wrong key — tamper demo ─────────────────────
-const uint8_t AES_WRONG[16] = {
-  0xDE,0xAD,0xBE,0xEF, 0xCA,0xFE,0xBA,0xBE,
-  0xDE,0xAD,0xBE,0xEF, 0xCA,0xFE,0xBA,0xBE
-};
-
-// ── ChaCha20 correct key (32 bytes) ─────────────────────
-const uint8_t CC_KEY[32] = {
-  0x00,0x01,0x02,0x03, 0x04,0x05,0x06,0x07,
-  0x08,0x09,0x0A,0x0B, 0x0C,0x0D,0x0E,0x0F,
-  0x10,0x11,0x12,0x13, 0x14,0x15,0x16,0x17,
-  0x18,0x19,0x1A,0x1B, 0x1C,0x1D,0x1E,0x1F
-};
-// ── ChaCha20 wrong key — tamper demo ────────────────────
-const uint8_t CC_WRONG[32] = {
-  0xFF,0xFE,0xFD,0xFC, 0xFB,0xFA,0xF9,0xF8,
-  0xF7,0xF6,0xF5,0xF4, 0xF3,0xF2,0xF1,0xF0,
-  0xEF,0xEE,0xED,0xEC, 0xEB,0xEA,0xE9,0xE8,
-  0xE7,0xE6,0xE5,0xE4, 0xE3,0xE2,0xE1,0xE0
-};
-// ── ChaCha20 nonce (12 bytes) — fixed for demo ──────────
-const uint8_t CC_NONCE[12] = {
-  0x00,0x00,0x00,0x09, 0x00,0x00,0x00,0x4A,
-  0x00,0x00,0x00,0x00
-};
-
-// ═══════════════════════════════════════════════════════
-//  ⑤ PIN DEFINITIONS
-// ═══════════════════════════════════════════════════════
 #define BUZZER_PIN   15
 #define SWITCH_PIN    4
 #define OLED_W      128
@@ -125,38 +43,16 @@ Adafruit_SSD1306 display(OLED_W, OLED_H, &Wire, -1);
 // ═══════════════════════════════════════════════════════
 //  ⑧ PACKET STRUCT (max ESP-NOW payload = 250 bytes)
 // ═══════════════════════════════════════════════════════
-#define MAX_PLAIN   48
-#define MAX_CIPHER  64   // 48 + up to 16 PKCS#7 pad
-
-struct Packet {
-  uint8_t cipher[MAX_CIPHER];
-  uint8_t nonce[12];   // ChaCha20 nonce
-  uint8_t cLen;        // encrypted length
-  uint8_t pLen;        // original plaintext length
-  bool    isHW;        // true = AES-128 | false = ChaCha20
-};
-// sizeof(Packet) = 64+12+1+1+1 = 79 bytes — well within 250
-
-// ═══════════════════════════════════════════════════════
-//  ⑨ GLOBAL STATE
-// ═══════════════════════════════════════════════════════
-
-// ESP-NOW ACK (set from callback, read from loop)
-volatile bool ackReceived = false;
-volatile bool ackSuccess  = false;
-
-// Receive pending (set from callback, processed in loop)
-volatile bool rxPending   = false;
-Packet pendingPkt;
+QueueHandle_t receiveQueue = nullptr;
+QueueHandle_t sendResults = nullptr;
+bool awaitingSendResult = false;
 
 // Packet counters
 uint16_t txCount = 0, rxCount = 0, errCount = 0;
 
-// Benchmark timings (µs)
-uint32_t last_hw_enc_us = 0;
-uint32_t last_sw_enc_us = 0;
-uint32_t last_hw_dec_us = 0;
-uint32_t last_sw_dec_us = 0;
+// Last measured encryption durations in microseconds.
+uint32_t last_aes_enc_us = 0;
+uint32_t last_chacha_enc_us = 0;
 
 // Last received packet (for tamper demo)
 Packet  lastRxPkt;
@@ -168,7 +64,6 @@ uint8_t composeLen = 0;
 
 // Received / tamper output
 char rxPlain[MAX_PLAIN + 1];
-char rxTamper[MAX_PLAIN + 1];
 
 // Display state machine
 enum DispState { COMPOSE, RECEIVED, TAMPER };
@@ -193,119 +88,7 @@ uint32_t t9Time   = 0;
 #define T9_TIMEOUT 700   // ms before char commits
 
 // ═══════════════════════════════════════════════════════
-//  ⑩ CHACHA20 — full RFC 8439 implementation
-// ═══════════════════════════════════════════════════════
-#define ROTL32(v,n) (((uint32_t)(v)<<(n))|((uint32_t)(v)>>(32-(n))))
-
-#define CC_QR(a,b,c,d)          \
-  (a)+=(b); (d)^=(a); (d)=ROTL32((d),16); \
-  (c)+=(d); (b)^=(c); (b)=ROTL32((b),12); \
-  (a)+=(b); (d)^=(a); (d)=ROTL32((d), 8); \
-  (c)+=(d); (b)^=(c); (b)=ROTL32((b), 7);
-
-static void cc20_block_fn(uint32_t out[16], const uint32_t in[16]) {
-  uint32_t x[16];
-  memcpy(x, in, 64);
-  for (int i = 0; i < 10; i++) {
-    // column rounds
-    CC_QR(x[0],x[4],x[ 8],x[12]);
-    CC_QR(x[1],x[5],x[ 9],x[13]);
-    CC_QR(x[2],x[6],x[10],x[14]);
-    CC_QR(x[3],x[7],x[11],x[15]);
-    // diagonal rounds
-    CC_QR(x[0],x[5],x[10],x[15]);
-    CC_QR(x[1],x[6],x[11],x[12]);
-    CC_QR(x[2],x[7],x[ 8],x[13]);
-    CC_QR(x[3],x[4],x[ 9],x[14]);
-  }
-  for (int i = 0; i < 16; i++) out[i] = x[i] + in[i];
-}
-
-static inline uint32_t u8to32_le(const uint8_t* p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1]<<8) |
-         ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
-}
-
-// ChaCha20 encrypt/decrypt (same operation — symmetric XOR)
-void chacha20_xor(const uint8_t* key, const uint8_t* nonce,
-                  uint32_t counter,
-                  const uint8_t* in, uint8_t* out, size_t len) {
-  uint32_t st[16];
-  // "expand 32-byte k"
-  st[0] = 0x61707865; st[1] = 0x3320646E;
-  st[2] = 0x79622D32; st[3] = 0x6B206574;
-  for (int i = 0; i < 8; i++) st[4+i] = u8to32_le(key + i*4);
-  st[12] = counter;
-  st[13] = u8to32_le(nonce);
-  st[14] = u8to32_le(nonce+4);
-  st[15] = u8to32_le(nonce+8);
-
-  size_t pos = 0;
-  while (pos < len) {
-    uint32_t blk[16];
-    cc20_block_fn(blk, st);
-    // serialize block to keystream
-    uint8_t ks[64];
-    for (int i = 0; i < 16; i++) {
-      ks[i*4]   =  blk[i]        & 0xFF;
-      ks[i*4+1] = (blk[i] >>  8) & 0xFF;
-      ks[i*4+2] = (blk[i] >> 16) & 0xFF;
-      ks[i*4+3] = (blk[i] >> 24) & 0xFF;
-    }
-    size_t chunk = (len - pos < 64) ? (len - pos) : 64;
-    for (size_t j = 0; j < chunk; j++) out[pos+j] = in[pos+j] ^ ks[j];
-    pos += chunk;
-    st[12]++;
-  }
-}
-
-// ═══════════════════════════════════════════════════════
-//  ⑪ AES-128-ECB WRAPPERS (mbedtls — hardware accelerated)
-// ═══════════════════════════════════════════════════════
-
-// Returns encrypted length (padded to multiple of 16)
-uint8_t aes_encrypt(const uint8_t* plain, uint8_t pLen,
-                    uint8_t* cipher, const uint8_t* key) {
-  // PKCS#7 padding
-  uint8_t padVal = 16 - (pLen % 16);
-  if (padVal == 0) padVal = 16;
-  uint8_t padded[MAX_CIPHER];
-  memcpy(padded, plain, pLen);
-  memset(padded + pLen, padVal, padVal);
-  uint8_t totalLen = pLen + padVal;
-
-  mbedtls_aes_context ctx;
-  mbedtls_aes_init(&ctx);
-  mbedtls_aes_setkey_enc(&ctx, key, 128);
-  for (uint8_t i = 0; i < totalLen; i += 16)
-    mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, padded+i, cipher+i);
-  mbedtls_aes_free(&ctx);
-  return totalLen;
-}
-
-// Returns plaintext length (strips PKCS#7 padding)
-uint8_t aes_decrypt(const uint8_t* cipher, uint8_t cLen,
-                    uint8_t* plain, const uint8_t* key) {
-  uint8_t buf[MAX_CIPHER];
-  mbedtls_aes_context ctx;
-  mbedtls_aes_init(&ctx);
-  mbedtls_aes_setkey_dec(&ctx, key, 128);
-  for (uint8_t i = 0; i < cLen; i += 16)
-    mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_DECRYPT, cipher+i, buf+i);
-  mbedtls_aes_free(&ctx);
-
-  // Strip PKCS#7 — if wrong key, padding will be garbage
-  uint8_t padLen = buf[cLen - 1];
-  if (padLen == 0 || padLen > 16) padLen = 0;  // invalid → treat as 0
-  uint8_t outLen = cLen - padLen;
-  if (outLen > MAX_PLAIN) outLen = MAX_PLAIN;
-  memcpy(plain, buf, outLen);
-  plain[outLen] = '\0';
-  return outLen;
-}
-
-// ═══════════════════════════════════════════════════════
-//  ⑫ BUZZER
+//  ⑩ BUZZER
 // ═══════════════════════════════════════════════════════
 void buzzerTone(uint16_t freq, uint16_t ms) {
   if (freq == 0) { delay(ms); return; }
@@ -352,29 +135,22 @@ void oledBoot() {
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(8, 4);   display.print("SECURE COMMS v2.0");
   display.setCursor(8, 16);  display.print(MY_NAME);
-  display.setCursor(8, 30);  display.print("KEY EXCHANGE");
+  display.setCursor(8, 30);  display.print("Initializing radio");
   display.display();
-  for (int i = 0; i < 3; i++) {
-    delay(500); display.print("."); display.display();
-  }
-  delay(300);
-  display.clearDisplay();
-  display.setCursor(16, 24); display.print("KEY OK  [SECURE]");
-  display.display();
-  delay(1000);
 }
 
 void oledUpdate() {
-  bool isHW = (digitalRead(SWITCH_PIN) == HIGH);
+  bool useAes = digitalRead(SWITCH_PIN) == HIGH;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
 
   // ── Line 0: status bar ──────────────────────────────
-  // Format: "AES  T:5 R:5 E:0"  or  "CC20 T:5 R:5 E:0"
+  // Keep the display on one line once any count exceeds three digits.
   char bar[22];
-  snprintf(bar, sizeof(bar), "%-4s T:%d R:%d E:%d",
-           isHW ? "AES" : "CC20", txCount, rxCount, errCount);
+  snprintf(bar, sizeof(bar), "%s T%03u R%03u E%03u", useAes ? "GCM" : "CCP",
+           std::min<unsigned>(txCount, 999), std::min<unsigned>(rxCount, 999),
+           std::min<unsigned>(errCount, 999));
   display.setCursor(0, 0); display.print(bar);
 
   // ── Separator ───────────────────────────────────────
@@ -406,266 +182,139 @@ void oledUpdate() {
 
   } else if (dispState == TAMPER) {
     display.setCursor(0, 12); display.print("!!TAMPER DEMO!!");
-    display.setCursor(0, 21); display.print("BAD KEY>");
-    display.setCursor(0, 30); display.print(rxTamper);
+    display.setCursor(0, 21); display.print("Modified tag blocked");
   }
 
   // ── Separator ───────────────────────────────────────
   display.drawLine(0, 42, 127, 42, SSD1306_WHITE);
 
-  // ── Bottom: timing + speedup (y: 44–62) ─────────────
-  if (last_hw_enc_us > 0 || last_sw_enc_us > 0) {
-    char t1[22], t2[22];
-    snprintf(t1, sizeof(t1), "HW:%luus SW:%luus",
-             last_hw_enc_us, last_sw_enc_us);
-    display.setCursor(0, 45); display.print(t1);
-
-    if (last_hw_enc_us > 0 && last_sw_enc_us > 0) {
-      float ratio = (float)last_sw_enc_us / (float)last_hw_enc_us;
-      snprintf(t2, sizeof(t2), "Speedup: %.1fx (HW wins)", ratio);
-      display.setCursor(0, 55); display.print(t2);
-    }
+  if (last_aes_enc_us || last_chacha_enc_us) {
+    display.setCursor(0, 45);
+    display.printf("GCM: %lu us", last_aes_enc_us);
+    display.setCursor(0, 55);
+    display.printf("CCP: %lu us", last_chacha_enc_us);
   } else {
-    display.setCursor(0, 50); display.print("# send  * back  D tamper");
+    display.setCursor(0, 50); display.print("# send  * back  D demo");
   }
 
   display.display();
 }
 
 // ═══════════════════════════════════════════════════════
-//  ⑭ SERIAL HACKER TERMINAL
+//  ⑭ RADIO SEND AND RECEIVE
 // ═══════════════════════════════════════════════════════
-void hackerPrint(const Packet& pkt, const char* plain,
-                 uint32_t decUs, bool isTamper) {
-  const char* LINE = "+----------------------------------------+";
-  const char* DLINE= "+========================================+";
-
-  Serial.println();
-  Serial.println(DLINE);
-  if (isTamper)
-    Serial.println("|  !! TAMPER — WRONG KEY DETECTED !!     |");
-  else
-    Serial.println("|       ENCRYPTED PACKET RECEIVED         |");
-  Serial.println(DLINE);
-  Serial.printf(  "| %-8s  Mode: %-28s|\n",
-    MY_NAME,
-    pkt.isHW ? "AES-128-ECB (Hardware)" : "ChaCha20  (Software)");
-  Serial.println(LINE);
-
-  // Hex dump
-  Serial.println("| CIPHERTEXT (hex):");
-  Serial.print(  "|  ");
-  for (int i = 0; i < pkt.cLen; i++) {
-    Serial.printf("0x%02X ", pkt.cipher[i]);
-    if ((i+1) % 8 == 0 && i+1 < pkt.cLen) Serial.print("\n|  ");
-  }
-  Serial.println();
-  Serial.println(LINE);
-
-  // Typewriter decrypt reveal
-  Serial.print("| DECRYPTING");
-  for (int i = 0; i < 3; i++) { delay(300); Serial.print("."); }
-  Serial.println();
-  Serial.print("| PLAINTEXT:  ");
-  for (int i = 0; plain[i]; i++) {
-    Serial.print(plain[i]);
-    delay(38);
-  }
-  Serial.println();
-  Serial.println(LINE);
-
-  // Stats
-  Serial.printf("| DEC TIME :  %lu us\n", decUs);
-  if (pkt.isHW && last_hw_enc_us > 0)
-    Serial.printf("| ENC TIME :  %lu us (AES HW)\n", last_hw_enc_us);
-  else if (!pkt.isHW && last_sw_enc_us > 0)
-    Serial.printf("| ENC TIME :  %lu us (ChaCha20 SW)\n", last_sw_enc_us);
-  if (last_hw_enc_us > 0 && last_sw_enc_us > 0) {
-    float ratio = (float)last_sw_enc_us / (float)last_hw_enc_us;
-    Serial.printf("| SPEEDUP  :  %.2fx  (HW is faster)\n", ratio);
-  }
-  Serial.printf("| FREE HEAP:  %d bytes\n", ESP.getFreeHeap());
-  Serial.printf("| PKT COUNT:  TX=%d RX=%d ERR=%d\n",
-                txCount, rxCount, errCount);
-  if (isTamper) {
-    Serial.println(LINE);
-    Serial.println("| [TAMPER] Wrong key used — output is garbled!");
-  }
-  Serial.println(DLINE);
-  Serial.println();
+const char* modeName(uint8_t mode) {
+  return mode == AES_GCM_MODE ? "AES-128-GCM" : "ChaCha20-Poly1305";
 }
 
-// ═══════════════════════════════════════════════════════
-//  ⑮ PROCESS RECEIVED PACKET  (called from loop, not callback)
-// ═══════════════════════════════════════════════════════
-void processReceived() {
-  Packet& pkt = pendingPkt;
-  memcpy(&lastRxPkt, &pkt, sizeof(Packet));
+void processReceived(const Packet& packet) {
+  if (packet.sender != 1 - THIS_NODE) return;
+  uint8_t plain[MAX_PLAIN + 1] = {};
+  const uint32_t started = micros();
+  if (!transformPacket(packet, AES_GCM_KEY, CHACHA_POLY_KEY, packet.cipher, plain)) {
+    errCount++;
+    Serial.println("[RX] Authentication failed");
+    beepError();
+    return;
+  }
+  Serial.printf("[RX] %s | bytes=%u | open_us=%lu\n",
+                modeName(packet.mode), packet.length, micros() - started);
+  lastRxPkt = packet;
   hasRxPkt = true;
   rxCount++;
-
-  uint8_t plain[MAX_PLAIN + 1];
-  memset(plain, 0, sizeof(plain));
-  uint32_t t0, t1;
-
-  if (pkt.isHW) {
-    // AES-128-ECB decrypt
-    t0 = micros();
-    aes_decrypt(pkt.cipher, pkt.cLen, plain, AES_KEY);
-    t1 = micros();
-    last_hw_dec_us = t1 - t0;
-  } else {
-    // ChaCha20 decrypt (same as encrypt)
-    t0 = micros();
-    chacha20_xor(CC_KEY, pkt.nonce, 1, pkt.cipher, plain, pkt.cLen);
-    plain[pkt.cLen] = '\0';
-    t1 = micros();
-    last_sw_dec_us = t1 - t0;
-  }
-
-  sanitise((char*)plain, MAX_PLAIN);
-  snprintf(rxPlain, sizeof(rxPlain), "%s", (char*)plain);
-
-  uint32_t decUs = pkt.isHW ? last_hw_dec_us : last_sw_dec_us;
-  hackerPrint(pkt, rxPlain, decUs, false);
+  sanitise(reinterpret_cast<char*>(plain), packet.length);
+  memcpy(rxPlain, plain, packet.length + 1);
   beepReceived();
   dispState = RECEIVED;
   oledUpdate();
 }
 
-// ═══════════════════════════════════════════════════════
-//  ⑯ TAMPER DEMO
-// ═══════════════════════════════════════════════════════
 void runTamperDemo() {
   if (!hasRxPkt) {
-    Serial.println("[TAMPER] No packet stored yet — receive one first");
-    display.clearDisplay();
-    display.setCursor(0,20); display.setTextSize(1);
-    display.print("Receive a msg first");
-    display.display();
-    delay(1500);
-    oledUpdate();
+    Serial.println("[DEMO] Receive an authenticated message first");
     return;
   }
-
-  uint8_t garbage[MAX_PLAIN + 1];
-  memset(garbage, 0, sizeof(garbage));
-  uint32_t t0 = micros();
-
-  if (lastRxPkt.isHW) {
-    aes_decrypt(lastRxPkt.cipher, lastRxPkt.cLen, garbage, AES_WRONG);
-  } else {
-    chacha20_xor(CC_WRONG, lastRxPkt.nonce, 1,
-                 lastRxPkt.cipher, garbage, lastRxPkt.cLen);
-    garbage[lastRxPkt.cLen] = '\0';
+  Packet trial = lastRxPkt;
+  trial.tag[0] ^= 1;
+  uint8_t discarded[MAX_PLAIN] = {};
+  if (transformPacket(trial, AES_GCM_KEY, CHACHA_POLY_KEY, trial.cipher, discarded)) {
+    Serial.println("[DEMO] Authentication self-check failed");
+    return;
   }
-  uint32_t decUs = micros() - t0;
-
-  sanitise((char*)garbage, MAX_PLAIN);
-  // Force some non-printable look — replace '\0' mid-string with '?'
-  for (int i = 0; i < (int)lastRxPkt.cLen && i < MAX_PLAIN; i++)
-    if (garbage[i] == 0) garbage[i] = '?';
-  snprintf(rxTamper, sizeof(rxTamper), "%s", (char*)garbage);
-
-  hackerPrint(lastRxPkt, rxTamper, decUs, true);
+  Serial.println("[DEMO] Modified authentication tag rejected");
   beepError();
   dispState = TAMPER;
   oledUpdate();
 }
 
-// ═══════════════════════════════════════════════════════
-//  ⑰ ENCRYPT + SEND
-// ═══════════════════════════════════════════════════════
 void sendMessage() {
-  if (composeLen == 0) {
-    Serial.println("[SEND] Buffer empty — nothing to send");
+  if (!composeLen) return;
+  esp_now_send_status_t status;
+  if (awaitingSendResult) {
+    if (xQueueReceive(sendResults, &status, 0) != pdTRUE) {
+      Serial.println("[TX] Previous radio send is still pending");
+      return;
+    }
+    awaitingSendResult = false;
+  }
+
+  Packet packet = {};
+  packet.version = PACKET_VERSION;
+  packet.mode = digitalRead(SWITCH_PIN) == HIGH ? AES_GCM_MODE : CHACHA_POLY_MODE;
+  packet.sender = THIS_NODE;
+  packet.length = composeLen;
+  esp_fill_random(packet.nonce, sizeof(packet.nonce));
+  const uint32_t started = micros();
+  if (!transformPacket(packet, AES_GCM_KEY, CHACHA_POLY_KEY,
+                       reinterpret_cast<uint8_t*>(composeMsg), packet.cipher, packet.tag)) {
+    errCount++;
+    Serial.println("[TX] Encryption failed");
+    beepError();
+    return;
+  }
+  uint32_t& elapsed = packet.mode == AES_GCM_MODE ? last_aes_enc_us : last_chacha_enc_us;
+  elapsed = micros() - started;
+  Serial.printf("[TX] %s | bytes=%u | seal_us=%lu\n", modeName(packet.mode), packet.length, elapsed);
+
+  const esp_err_t result = esp_now_send(PEER_MAC, reinterpret_cast<uint8_t*>(&packet), sizeof(packet));
+  if (result != ESP_OK) {
+    errCount++;
+    Serial.printf("[TX] Radio rejected send: %s\n", esp_err_to_name(result));
+    beepError();
     return;
   }
 
-  bool isHW = (digitalRead(SWITCH_PIN) == HIGH);
-  Packet pkt;
-  memset(&pkt, 0, sizeof(pkt));
-  memcpy(pkt.nonce, CC_NONCE, 12);
-  pkt.pLen = composeLen;
-  pkt.isHW = isHW;
-
-  uint32_t t0, t1;
-
-  if (isHW) {
-    // ── AES-128-ECB encrypt ──────────────────────────
-    t0 = micros();
-    pkt.cLen = aes_encrypt((uint8_t*)composeMsg, composeLen,
-                            pkt.cipher, AES_KEY);
-    t1 = micros();
-    last_hw_enc_us = t1 - t0;
-    Serial.printf("[SEND] AES-128 | \"%s\" | enc:%lu us | cLen:%d\n",
-                  composeMsg, last_hw_enc_us, pkt.cLen);
-  } else {
-    // ── ChaCha20 encrypt ─────────────────────────────
-    t0 = micros();
-    chacha20_xor(CC_KEY, CC_NONCE, 1,
-                 (uint8_t*)composeMsg, pkt.cipher, composeLen);
-    t1 = micros();
-    pkt.cLen = composeLen;
-    last_sw_enc_us = t1 - t0;
-    Serial.printf("[SEND] ChaCha20 | \"%s\" | enc:%lu us | cLen:%d\n",
-                  composeMsg, last_sw_enc_us, pkt.cLen);
-  }
-
-  // ── Send via ESP-NOW ─────────────────────────────────
-  ackReceived = false;
-  ackSuccess  = false;
-
-  esp_err_t res = esp_now_send(PEER_MAC, (uint8_t*)&pkt, sizeof(pkt));
-  if (res != ESP_OK) {
+  awaitingSendResult = xQueueReceive(sendResults, &status, pdMS_TO_TICKS(600)) != pdTRUE;
+  if (awaitingSendResult || status != ESP_NOW_SEND_SUCCESS) {
     errCount++;
+    Serial.println("[TX] Link-layer delivery unconfirmed");
     beepError();
-    Serial.printf("[ERR] esp_now_send: %s\n", esp_err_to_name(res));
-    oledUpdate();
     return;
   }
 
-  // Wait for ACK (max 600 ms)
-  uint32_t t_wait = millis();
-  while (!ackReceived && (millis() - t_wait < 600));
-
-  if (ackSuccess) {
-    txCount++;
-    beepSent();
-    Serial.printf("[ACK] Delivered — TX total: %d\n", txCount);
-  } else {
-    errCount++;
-    beepError();
-    Serial.println("[ERR] No ACK — delivery failed");
-  }
-
-  // Clear buffer & return to compose screen
+  txCount++;
+  Serial.println("[TX] Link-layer delivery confirmed");
+  beepSent();
   composeLen = 0;
-  memset(composeMsg, 0, sizeof(composeMsg));
-  t9Key = 0; t9Idx = 0;
+  composeMsg[0] = '\0';
+  t9Key = 0;
+  t9Idx = 0;
   dispState = COMPOSE;
   oledUpdate();
 }
 
-// ═══════════════════════════════════════════════════════
-//  ⑱ ESP-NOW CALLBACKS  (kept minimal — set flags only)
-// ═══════════════════════════════════════════════════════
-void OnDataSent(const uint8_t* mac, esp_now_send_status_t status) {
-  ackSuccess  = (status == ESP_NOW_SEND_SUCCESS);
-  ackReceived = true;
+void OnDataSent(const wifi_tx_info_t*, esp_now_send_status_t status) {
+  xQueueSend(sendResults, &status, 0);
 }
 
-void OnDataRecv(const esp_now_recv_info_t* info,
-                const uint8_t* data, int len) {
-  if (len != (int)sizeof(Packet)) return;
-  memcpy(&pendingPkt, data, sizeof(Packet));
-  rxPending = true;
-  // Do NOT call display or Serial here — process in loop()
+void OnDataRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+  if (!info || !info->src_addr || !data || len != static_cast<int>(sizeof(Packet)) ||
+      memcmp(info->src_addr, PEER_MAC, sizeof(PEER_MAC)) != 0) return;
+  Packet packet;
+  memcpy(&packet, data, sizeof(packet));
+  if (validHeader(packet)) xQueueSend(receiveQueue, &packet, 0);
 }
 
-// ═══════════════════════════════════════════════════════
-//  ⑲ T9 STATE MACHINE
-// ═══════════════════════════════════════════════════════
 void t9Commit() {
   if (t9Key == 0) return;
   if (composeLen < MAX_PLAIN) {
@@ -752,8 +401,23 @@ void setup() {
 
   Serial.println("\n" + String("=").substring(0,1));
   Serial.println("=================================================");
-  Serial.println("  ESP32 ENCRYPTED CHAT TERMINAL — " MY_NAME);
+  Serial.printf("  ESP32 AUTHENTICATED CHAT — %s\n", MY_NAME);
   Serial.println("=================================================");
+
+  const uint8_t zero[32] = {};
+  if (memcmp(PEER_MAC, zero, sizeof(PEER_MAC)) == 0 ||
+      memcmp(AES_GCM_KEY, zero, sizeof(AES_GCM_KEY)) == 0 ||
+      memcmp(CHACHA_POLY_KEY, zero, sizeof(CHACHA_POLY_KEY)) == 0) {
+    Serial.println("Set peer address and both keys in link_config.h");
+    while (true) delay(1000);
+  }
+
+  receiveQueue = xQueueCreate(4, sizeof(Packet));
+  sendResults = xQueueCreate(1, sizeof(esp_now_send_status_t));
+  if (!receiveQueue || !sendResults) {
+    Serial.println("Unable to allocate radio queues");
+    while (true) delay(1000);
+  }
 
   // ── Pins ───────────────────────────────────────────
   pinMode(BUZZER_PIN, OUTPUT);
@@ -779,11 +443,10 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
 
-  // Long-range mode + maximum TX power
+  // Long-range mode for compatible ESP32 peers.
   esp_wifi_set_protocol(WIFI_IF_STA,
     WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
     WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
-  esp_wifi_set_max_tx_power(78);   // 19.5 dBm — maximum
 
   // ── ESP-NOW ────────────────────────────────────────
   if (esp_now_init() != ESP_OK) {
@@ -793,24 +456,25 @@ void setup() {
     display.display();
     while (1) { delay(500); }
   }
-  esp_now_register_send_cb((esp_now_send_cb_t)OnDataSent);
-  esp_now_register_recv_cb(OnDataRecv);
+  if (esp_now_register_send_cb(OnDataSent) != ESP_OK ||
+      esp_now_register_recv_cb(OnDataRecv) != ESP_OK) {
+    Serial.println("[ERR] ESP-NOW callback registration failed");
+    while (true) delay(1000);
+  }
 
   // Register peer
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, PEER_MAC, 6);
   peer.channel = 0;
+  peer.ifidx = WIFI_IF_STA;
   peer.encrypt = false;
   if (esp_now_add_peer(&peer) != ESP_OK) {
     Serial.println("[ERR] Add peer failed — check MAC addresses");
-  } else {
-    Serial.printf("[OK] Peer registered: %02X:%02X:%02X:%02X:%02X:%02X\n",
-      PEER_MAC[0],PEER_MAC[1],PEER_MAC[2],
-      PEER_MAC[3],PEER_MAC[4],PEER_MAC[5]);
+    while (true) delay(1000);
   }
 
   Serial.println("[OK] Ready.");
-  Serial.println("[INFO] SWITCH HIGH=AES | LOW=ChaCha20");
+  Serial.println("[INFO] SWITCH HIGH=AES-GCM | LOW=ChaCha20-Poly1305");
   Serial.println("[INFO] # = send | * = backspace | D = tamper demo");
   Serial.println("-------------------------------------------------\n");
 
@@ -823,9 +487,9 @@ void setup() {
 // ═══════════════════════════════════════════════════════
 void loop() {
   // ── Received packet pending? ──────────────────────
-  if (rxPending) {
-    rxPending = false;
-    processReceived();
+  Packet packet;
+  if (xQueueReceive(receiveQueue, &packet, 0) == pdTRUE) {
+    processReceived(packet);
   }
 
   // ── T9 auto-commit on timeout ─────────────────────

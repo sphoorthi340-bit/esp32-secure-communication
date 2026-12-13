@@ -1,5 +1,7 @@
 # ESP32 authenticated chat over ESP-NOW
 
+Repository owner: [S Shashank Sphoorthi](https://github.com/sphoorthi340-bit).
+
 Two ESP32 nodes exchange short keypad messages over ESP-NOW. The physical switch selects AES-128-GCM or ChaCha20-Poly1305. The receiver authenticates the packet before showing plaintext on its SSD1306 display. The serial monitor reports message length, measured crypto duration, and radio send status.
 
 ![Original ESP32 prototype](assets/hardware_setup_1.jpeg)

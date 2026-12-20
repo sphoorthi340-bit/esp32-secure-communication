@@ -1,10 +1,14 @@
 # ESP32 authenticated chat over ESP-NOW
 
+[Follow an authenticated message](https://sphoorthi340-bit.github.io/Tech-Portfolio-Website/demos/message/) · [How it works](https://sphoorthi340-bit.github.io/Tech-Portfolio-Website/projects/message/)
+
 Repository owner: [S Shashank Sphoorthi](https://github.com/sphoorthi340-bit).
 
 Two ESP32 nodes exchange short keypad messages over ESP-NOW. The physical switch selects AES-128-GCM or ChaCha20-Poly1305. The receiver authenticates the packet before showing plaintext on its SSD1306 display. The serial monitor reports message length, measured crypto duration, and radio send status.
 
-![Original ESP32 prototype](assets/hardware_setup_1.jpeg)
+![Browser and recorded-host message walkthrough captured from the working build](docs/lab/walkthrough.gif)
+
+Static fallback: ![Original ESP32 prototype](assets/hardware_setup_1.jpeg)
 
 ## Follow a message
 

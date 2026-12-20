@@ -6,6 +6,29 @@ Two ESP32 nodes exchange short keypad messages over ESP-NOW. The physical switch
 
 ![Original ESP32 prototype](assets/hardware_setup_1.jpeg)
 
+## Follow a message
+
+![Working browser message demonstration](docs/lab/preview-1440.png)
+
+Send HELLO, then run the known rejection example. Browser AES-128-GCM uses real Web Crypto with an ephemeral key; the ChaCha option replays a recorded Python cryptography host reference matching the existing C++ reference bytes. ESP-NOW is a labelled illustration, not a transmission. Recipient text is cleared before every operation and on authentication rejection.
+
+```mermaid
+flowchart LR
+  Input[Keypad / sample input] --> Mode[Physical switch / browser selector]
+  Mode --> Seal[Authenticated header and ciphertext]
+  Seal --> Radio[ESP-NOW on hardware; illustrative in browser]
+  Radio --> Verify[Tag verification]
+  Verify --> Display[Accepted plaintext only]
+```
+
+| Path | Technology and job | Validation / limit |
+|---|---|---|
+| Browser AES | Native Web Crypto AES-GCM | Live ephemeral-key operation, no device timing |
+| Recorded ChaCha | Python cryptography ChaCha20Poly1305 | Existing reference bytes and known rejection; fixed HELLO |
+| Hardware | ESP32, Mbed TLS and Arduino Crypto | Original C++ reference checks below; device build not run in this pass |
+
+Run `python -m http.server 3000 --directory docs/lab`. Static deployment uses a copy in the existing portfolio Pages catalogue. No host keys or board messages are published. Reset/refresh discards browser key material. Roll back by restoring the prior portfolio artifact. The existing C++ reference test remains the firmware verification procedure; host-library parity does not replace a device run.
+
 ## Hardware
 
 | Component | Wiring |

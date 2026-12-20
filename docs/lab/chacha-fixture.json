@@ -1,0 +1,12 @@
+{
+  "mode": "Recorded host reference check, not ESP32 device output",
+  "message": "HELLO",
+  "nonce": "000102030405060708090a0b",
+  "header": "02020005",
+  "ciphertext": "c1be444c66",
+  "tag": "7e6b9d6d53482fd3aafd9f92b8f1297b",
+  "accepted": true,
+  "invalid_tag_rejected": true,
+  "reference": "tests/packet_crypto_test.cpp",
+  "tool": "Python cryptography ChaCha20Poly1305; reference bytes match existing C++ test"
+}

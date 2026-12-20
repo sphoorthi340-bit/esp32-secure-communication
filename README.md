@@ -8,7 +8,7 @@ Two ESP32 nodes exchange short keypad messages over ESP-NOW. The physical switch
 
 ![Browser and recorded-host message walkthrough captured from the working build](docs/lab/walkthrough.gif)
 
-Static fallback: Original ESP32 prototype](assets/hardware_setup_1.jpeg)
+Static fallback: ![Original ESP32 prototype](assets/hardware_setup_1.jpeg)
 
 ## Follow a message
 
